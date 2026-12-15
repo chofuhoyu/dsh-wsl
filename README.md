@@ -83,6 +83,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\dsh-wsl-install.ps
 | `DshWslTray.exe --restart` | 重启 DSH |
 | `DshWslTray.exe --update` | 检查并更新 DSH |
 | `DshWslTray.exe --exit` | 停止 DSH 并退出托盘 |
+| `DshWslTray.exe --create-shortcut` | 创建/刷新桌面快捷方式后退出 |
+| `DshWslTray.exe --enable-startup` | 创建开机后台托盘快捷方式后退出 |
+| `DshWslTray.exe --disable-startup` | 删除开机后台托盘快捷方式后退出 |
 
 ## 配置
 
