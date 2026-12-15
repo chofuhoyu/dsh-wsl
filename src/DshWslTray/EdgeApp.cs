@@ -1,5 +1,8 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Win32;
 
 namespace DshWslTray;
@@ -8,9 +11,20 @@ internal sealed class EdgeApp
 {
     private const string AppWindowClass = "Chrome_WidgetWin_1";
     private const string WindowTitlePrefix = "DeepSeek Harness";
+    private const uint SwpNoZOrder = 0x0004;
+    private const uint SwpNoActivate = 0x0010;
+    private const int WmKeyDown = 0x0100;
+    private const int WmKeyUp = 0x0101;
+    private const int VkF5 = 0x74;
+    private static readonly TimeSpan WindowAppearTimeout = TimeSpan.FromSeconds(12);
+    private static readonly TimeSpan PageReadyTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan ReloadRecoveryTimeout = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan PreviousBrowserExitTimeout = TimeSpan.FromSeconds(2);
     private readonly string _userDataDirectory;
     private string? _edgePath;
     private string? _lastUrl;
+    private int _windowProcessId;
+    private IntPtr _appWindow;
 
     public EdgeApp()
     {
@@ -23,7 +37,7 @@ internal sealed class EdgeApp
 
     public bool HasAppWindow => FindWindows().Count > 0;
 
-    public void Open(string url)
+    public bool Open(string url)
     {
         if (string.IsNullOrWhiteSpace(url))
         {
@@ -33,19 +47,36 @@ internal sealed class EdgeApp
         var edge = _edgePath ??= FindEdge()
             ?? throw new FileNotFoundException("未找到 Microsoft Edge（msedge.exe）。");
 
-        if (_lastUrl == url)
+        var existing = FindWindows();
+        if (_lastUrl == url && existing.Count > 0)
         {
-            var existing = FindWindows();
-            if (existing.Count > 0 && FocusWindow(existing[0]))
+            RememberWindowProcess(existing[0]);
+            if (FocusWindow(existing[0]) && EnsurePageReady(existing[0]))
             {
-                return;
+                return true;
             }
+            Log.Warn("Existing DSH window could not be confirmed ready; recreating it");
+            existing = FindWindows();
         }
 
         // A different URL means a new DSH process/token (or an unknown leftover
         // window): close our old app windows so only one clean window remains.
-        CloseAppWindows();
+        if (existing.Count > 0)
+        {
+            CloseAppWindows();
+        }
+        else
+        {
+            // The user closed the Edge window from its title bar. Edge's
+            // browser process can outlive the window briefly; launching a new
+            // instance during that shutdown can leave a window stuck on the
+            // boot screen. Wait for our previous browser process to finish,
+            // then start Edge from a clean state.
+            _lastUrl = null;
+            WaitForPreviousBrowserExit();
+        }
         Directory.CreateDirectory(_userDataDirectory);
+        DisableTranslateOffer();
 
         var startInfo = new ProcessStartInfo
         {
@@ -63,18 +94,223 @@ internal sealed class EdgeApp
         startInfo.ArgumentList.Add("--disable-features=msEdgeFirstRunExperience,msEdgeOnRampFRE");
         startInfo.ArgumentList.Add("--window-size=1320,880");
 
+        var windowsBeforeLaunch = SnapshotMsEdgeWindows();
         Process.Start(startInfo);
         _lastUrl = url;
 
-        // Let Edge create the app window before returning, so an immediate
-        // second tray click focuses the existing window.
-        for (var i = 0; i < 25; i++)
+        // Edge can need several seconds to create its window after the previous
+        // instance has exited. Wait for the real window, put it on the same
+        // display as the startup card, and bring it to the foreground. Without
+        // that last step the new window can stay behind another app while its
+        // web page still looks like it is loading forever.
+        var window = WaitForNewWindow(windowsBeforeLaunch, WindowAppearTimeout);
+        if (window == IntPtr.Zero)
         {
-            if (FindWindows().Count > 0)
+            Log.Error($"Edge app window did not appear within {WindowAppearTimeout.TotalSeconds:0} seconds");
+            return false;
+        }
+        RememberWindowProcess(window);
+        PlaceWindowOnPreferredScreen(window);
+        if (!FocusWindow(window))
+        {
+            Log.Warn("Edge app window was created but Windows did not confirm it as the foreground window");
+        }
+        if (!EnsurePageReady(window))
+        {
+            Log.Error("Edge app window stayed at its loading title even after reloading; DSH page did not open");
+            return false;
+        }
+        return true;
+    }
+
+    private IntPtr WaitForNewWindow(HashSet<IntPtr> windowsBeforeLaunch, TimeSpan timeout)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        while (stopwatch.Elapsed < timeout)
+        {
+            var found = IntPtr.Zero;
+            NativeMethods.EnumWindows((window, _) =>
             {
-                break;
+                if (window != IntPtr.Zero &&
+                    !windowsBeforeLaunch.Contains(window) &&
+                    IsVisibleEdgeAppWindow(window))
+                {
+                    found = window;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            if (found != IntPtr.Zero)
+            {
+                return found;
             }
-            Thread.Sleep(100);
+            Thread.Sleep(25);
+        }
+        return IntPtr.Zero;
+    }
+
+    /// <summary>
+    /// Edge occasionally creates its app window before the navigation has
+    /// committed: the title stays at the 127.0.0.1 URL with the loading
+    /// spinner even though the DSH server is healthy. A refresh recovers it
+    /// immediately. Detect that state and send F5 to our own window; retry a
+    /// couple of times before reporting failure.
+    /// </summary>
+    private bool EnsurePageReady(IntPtr window)
+    {
+        if (WaitForLoadedTitle(window, PageReadyTimeout))
+        {
+            return true;
+        }
+        for (var attempt = 1; attempt <= 2; attempt++)
+        {
+            if (!NativeMethods.IsWindow(window))
+            {
+                return false;
+            }
+            Log.Warn($"Edge DSH window is still loading with title '{ReadWindowTitle(window)}'; reloading it (attempt {attempt})");
+            FocusWindow(window);
+            ReloadWindow(window);
+            if (WaitForLoadedTitle(window, ReloadRecoveryTimeout))
+            {
+                Log.Info($"Reloading the Edge DSH window recovered the page (attempt {attempt})");
+                return true;
+            }
+        }
+        return IsLoadedTitle(window);
+    }
+
+    private static bool WaitForLoadedTitle(IntPtr window, TimeSpan timeout)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        do
+        {
+            if (!NativeMethods.IsWindow(window))
+            {
+                return false;
+            }
+            if (IsLoadedTitle(window))
+            {
+                return true;
+            }
+            Thread.Sleep(50);
+        } while (stopwatch.Elapsed < timeout);
+        return IsLoadedTitle(window);
+    }
+
+    private static bool IsLoadedTitle(IntPtr window)
+    {
+        var title = ReadWindowTitle(window);
+        // A normal Edge tab/window ends with "Microsoft Edge"; the app-mode
+        // window does not, so its loaded title stays just "DeepSeek Harness".
+        return title.StartsWith(WindowTitlePrefix, StringComparison.OrdinalIgnoreCase) &&
+               !title.Contains("Microsoft Edge", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string ReadWindowTitle(IntPtr window)
+    {
+        var title = new StringBuilder(512);
+        NativeMethods.GetWindowText(window, title, title.Capacity);
+        return title.ToString();
+    }
+
+    private static void ReloadWindow(IntPtr window)
+    {
+        // The window was just focused by FocusWindow. Post the refresh to that
+        // exact window rather than injecting input into whatever has focus.
+        NativeMethods.PostMessage(window, WmKeyDown, new IntPtr(VkF5), IntPtr.Zero);
+        Thread.Sleep(30);
+        NativeMethods.PostMessage(window, WmKeyUp, new IntPtr(VkF5), IntPtr.Zero);
+    }
+
+    private void RememberWindowProcess(IntPtr window)
+    {
+        if (NativeMethods.GetWindowThreadProcessId(window, out var processId) != 0 && processId != 0)
+        {
+            _windowProcessId = (int)processId;
+            _appWindow = window;
+        }
+    }
+
+    private void WaitForPreviousBrowserExit()
+    {
+        var processId = Interlocked.Exchange(ref _windowProcessId, 0);
+        _appWindow = IntPtr.Zero;
+        if (processId == 0)
+        {
+            return;
+        }
+        try
+        {
+            using var process = Process.GetProcessById(processId);
+            if (!process.ProcessName.Equals("msedge", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+            if (!process.HasExited)
+            {
+                var waited = Stopwatch.StartNew();
+                if (!process.WaitForExit((int)PreviousBrowserExitTimeout.TotalMilliseconds))
+                {
+                    Log.Warn($"Previous Edge process {processId} was still exiting after {waited.ElapsedMilliseconds} ms");
+                }
+            }
+        }
+        catch (ArgumentException)
+        {
+            // Already exited; this is the normal fast path.
+        }
+        catch (InvalidOperationException)
+        {
+            // Exited while its state was being read.
+        }
+    }
+
+    private static void PlaceWindowOnPreferredScreen(IntPtr window)
+    {
+        try
+        {
+            var screen = DisplayLayout.PreferredScreen();
+            var work = screen.WorkingArea;
+            var scale = DisplayLayout.GetScaleForPoint(DisplayLayout.CenterOf(screen));
+            var workWidthDip = work.Width / scale;
+            var workHeightDip = work.Height / scale;
+            var widthDip = Math.Min(1320f, Math.Max(640f, workWidthDip * 0.92f));
+            var heightDip = Math.Min(880f, Math.Max(480f, workHeightDip * 0.92f));
+            var width = Math.Min(work.Width, Math.Max(1, (int)MathF.Round(widthDip * scale)));
+            var height = Math.Min(work.Height, Math.Max(1, (int)MathF.Round(heightDip * scale)));
+            var x = work.Left + (work.Width - width) / 2;
+            var y = work.Top + (work.Height - height) / 2;
+
+            if (NativeMethods.IsIconic(window) || NativeMethods.IsZoomed(window))
+            {
+                NativeMethods.ShowWindowAsync(window, NativeMethods.SwRestore);
+                Thread.Sleep(40);
+            }
+
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                if (!NativeMethods.SetWindowPos(
+                        window, IntPtr.Zero, x, y, width, height, SwpNoZOrder | SwpNoActivate))
+                {
+                    Log.Warn("Unable to move the DSH window to the preferred display");
+                    return;
+                }
+                Thread.Sleep(80);
+                if (NativeMethods.GetWindowRect(window, out var rect) &&
+                    Math.Abs(rect.Left - x) <= 2 &&
+                    Math.Abs(rect.Top - y) <= 2 &&
+                    Math.Abs(rect.Right - rect.Left - width) <= 2 &&
+                    Math.Abs(rect.Bottom - rect.Top - height) <= 2)
+                {
+                    break;
+                }
+            }
+            Log.Info($"DSH window placed on {screen.DeviceName} at {x},{y} ({width}x{height})");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("Unable to place the DSH window on the preferred display: " + ex.Message);
         }
     }
 
@@ -83,17 +319,23 @@ internal sealed class EdgeApp
         var windows = FindWindows();
         if (windows.Count == 0)
         {
+            _appWindow = IntPtr.Zero;
             _lastUrl = null;
             return;
         }
 
+        var processIds = new HashSet<int>();
         foreach (var window in windows)
         {
+            if (NativeMethods.GetWindowThreadProcessId(window, out var processId) != 0 && processId != 0)
+            {
+                processIds.Add((int)processId);
+            }
             NativeMethods.PostMessage(window, NativeMethods.WmClose, IntPtr.Zero, IntPtr.Zero);
         }
-        for (var i = 0; i < 30; i++)
+        for (var i = 0; i < 50; i++)
         {
-            if (FindWindows().Count == 0)
+            if (FindWindows().Count == 0 && ProcessesExited(processIds))
             {
                 break;
             }
@@ -103,14 +345,121 @@ internal sealed class EdgeApp
         var remaining = FindWindows().Count;
         if (remaining > 0)
         {
-            Log.Warn($"Edge app window did not close within 3 seconds ({remaining} remaining)");
+            Log.Warn($"Edge app window did not close within 5 seconds ({remaining} remaining)");
         }
+        else if (!ProcessesExited(processIds))
+        {
+            Log.Warn("Edge process is still exiting after its app window closed");
+        }
+        _appWindow = IntPtr.Zero;
+        _windowProcessId = 0;
         _lastUrl = null;
     }
 
-    private static List<IntPtr> FindWindows()
+    private static bool ProcessesExited(IEnumerable<int> processIds)
+    {
+        foreach (var processId in processIds)
+        {
+            try
+            {
+                using var process = Process.GetProcessById(processId);
+                if (!process.HasExited)
+                {
+                    return false;
+                }
+            }
+            catch (ArgumentException)
+            {
+                // The process is already gone.
+            }
+            catch (InvalidOperationException)
+            {
+                // The process exited while its state was being read.
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Edge offers to translate pages whose language differs from the browser UI
+    /// language (for example DSH's English page on a Chinese Windows). The dedicated
+    /// app profile is ours, so turn that offer off in its Preferences before every
+    /// launch. The command-line Translate switches do not stop the bubble.
+    /// </summary>
+    private void DisableTranslateOffer()
+    {
+        try
+        {
+            var profileDirectory = Path.Combine(_userDataDirectory, "Default");
+            Directory.CreateDirectory(profileDirectory);
+            var preferencesPath = Path.Combine(profileDirectory, "Preferences");
+
+            JsonObject preferences;
+            if (File.Exists(preferencesPath))
+            {
+                var raw = File.ReadAllText(preferencesPath, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    preferences = new JsonObject();
+                }
+                else
+                {
+                    preferences = JsonNode.Parse(raw) as JsonObject
+                        ?? throw new InvalidDataException("Edge Preferences root is not an object");
+                }
+            }
+            else
+            {
+                preferences = new JsonObject();
+            }
+
+            if (preferences["translate"] is not JsonObject translate)
+            {
+                translate = new JsonObject();
+                preferences["translate"] = translate;
+            }
+
+            if (translate["enabled"] is JsonValue enabledValue
+                && enabledValue.TryGetValue<bool>(out var enabled)
+                && !enabled)
+            {
+                return;
+            }
+
+            translate["enabled"] = false;
+            var json = preferences.ToJsonString(new JsonSerializerOptions
+            {
+                Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            });
+            var tempPath = preferencesPath + ".dsh-wsl.tmp";
+            try
+            {
+                File.WriteAllText(tempPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                File.Move(tempPath, preferencesPath, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            // Never block opening DSH because the profile preference could not be
+            // updated; the window still opens, at worst with Edge's translate offer.
+            Log.Warn("Unable to disable Edge's translate offer: " + ex.Message);
+        }
+    }
+
+    private List<IntPtr> FindWindows()
     {
         var result = new List<IntPtr>();
+        if (_appWindow != IntPtr.Zero && !NativeMethods.IsWindow(_appWindow))
+        {
+            _appWindow = IntPtr.Zero;
+        }
         NativeMethods.EnumWindows((window, _) =>
         {
             if (IsOurWindow(window))
@@ -122,7 +471,7 @@ internal sealed class EdgeApp
         return result;
     }
 
-    private static bool IsOurWindow(IntPtr window)
+    private static bool IsVisibleEdgeAppWindow(IntPtr window)
     {
         if (!NativeMethods.IsWindowVisible(window))
         {
@@ -136,21 +485,11 @@ internal sealed class EdgeApp
             return false;
         }
 
-        var titleBuilder = new StringBuilder(512);
-        NativeMethods.GetWindowText(window, titleBuilder, titleBuilder.Capacity);
-        var title = titleBuilder.ToString();
-        if (!title.StartsWith(WindowTitlePrefix, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-        // A normal Edge tab/window ends with "Microsoft Edge"; the app-mode
-        // window does not, so its title stays just "DeepSeek Harness".
-        if (title.Contains("Microsoft Edge", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
         NativeMethods.GetWindowThreadProcessId(window, out var processId);
+        if (processId == 0)
+        {
+            return false;
+        }
         try
         {
             using var process = Process.GetProcessById((int)processId);
@@ -160,6 +499,38 @@ internal sealed class EdgeApp
         {
             return false;
         }
+    }
+
+    private static HashSet<IntPtr> SnapshotMsEdgeWindows()
+    {
+        var result = new HashSet<IntPtr>();
+        NativeMethods.EnumWindows((window, _) =>
+        {
+            if (IsVisibleEdgeAppWindow(window))
+            {
+                result.Add(window);
+            }
+            return true;
+        }, IntPtr.Zero);
+        return result;
+    }
+
+    private bool IsOurWindow(IntPtr window)
+    {
+        if (!IsVisibleEdgeAppWindow(window))
+        {
+            return false;
+        }
+
+        NativeMethods.GetWindowThreadProcessId(window, out var processId);
+        // A window we just launched may still have the URL as its title while
+        // the page is loading. Track it by handle + browser pid until the real
+        // title arrives, otherwise the launcher cannot see or recover it.
+        if (window == _appWindow && (int)processId == _windowProcessId)
+        {
+            return true;
+        }
+        return IsLoadedTitle(window);
     }
 
     private static bool FocusWindow(IntPtr window)
@@ -178,6 +549,23 @@ internal sealed class EdgeApp
             NativeMethods.ShowWindowAsync(window, NativeMethods.SwShow);
         }
 
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            if (NativeMethods.GetForegroundWindow() == window)
+            {
+                return true;
+            }
+            if (TrySetForeground(window))
+            {
+                return true;
+            }
+            Thread.Sleep(50);
+        }
+        return NativeMethods.GetForegroundWindow() == window;
+    }
+
+    private static bool TrySetForeground(IntPtr window)
+    {
         var foreground = NativeMethods.GetForegroundWindow();
         var foregroundThread = foreground == IntPtr.Zero
             ? 0
@@ -198,7 +586,6 @@ internal sealed class EdgeApp
             }
             NativeMethods.BringWindowToTop(window);
             NativeMethods.SetForegroundWindow(window);
-            return true;
         }
         finally
         {
@@ -211,6 +598,33 @@ internal sealed class EdgeApp
                 NativeMethods.AttachThreadInput(currentThread, foregroundThread, false);
             }
         }
+        if (NativeMethods.GetForegroundWindow() == window)
+        {
+            return true;
+        }
+
+        // Windows' foreground lock can reject SetForegroundWindow when the
+        // request comes from the tray after the user double-clicked a shortcut
+        // (a short-lived second instance, not the tray, owns foreground
+        // permission). A synthetic Alt key press releases that lock; only do
+        // this when the normal request was refused, and only as part of an
+        // explicit "open DSH" action.
+        NativeMethods.keybd_event(NativeMethods.VkMenu, 0, 0, UIntPtr.Zero);
+        try
+        {
+            NativeMethods.BringWindowToTop(window);
+            NativeMethods.SetForegroundWindow(window);
+        }
+        finally
+        {
+            NativeMethods.keybd_event(NativeMethods.VkMenu, 0, NativeMethods.KeyEventKeyUp, UIntPtr.Zero);
+        }
+        if (NativeMethods.GetForegroundWindow() == window)
+        {
+            return true;
+        }
+        NativeMethods.SwitchToThisWindow(window, true);
+        return NativeMethods.GetForegroundWindow() == window;
     }
 
     private static string? FindEdge()

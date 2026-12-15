@@ -33,6 +33,7 @@
     <EmbeddedResource Include="..\..\scripts\dsh-wsl.sh" LogicalName="DshWslTray.dsh-wsl.sh" />
     <EmbeddedResource Include="assets\dsh.ico" LogicalName="DshWslTray.dsh.ico" />
     <None Include="assets\dsh.ico" />
+    <None Include="assets\dsh-desktop.png" />
   </ItemGroup>
 
 </Project>

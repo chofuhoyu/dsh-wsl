@@ -5,16 +5,6 @@ using System.Text;
 
 namespace DshWslTray;
 
-internal enum ServiceState
-{
-    Stopped,
-    Preparing,
-    Starting,
-    Running,
-    Stopping,
-    Error,
-}
-
 internal sealed class TrayAppContext : ApplicationContext
 {
     private readonly Settings _settings;
@@ -22,18 +12,9 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly WslClient _wsl;
     private readonly EdgeApp _edge;
     private readonly Icon _appIcon;
-    private readonly Font _openFont;
     private readonly NotifyIcon _tray;
-    private readonly ContextMenuStrip _menu;
-    private readonly ToolStripMenuItem _statusItem;
-    private readonly ToolStripMenuItem _openItem;
-    private readonly ToolStripMenuItem _restartItem;
-    private readonly ToolStripMenuItem _stopItem;
-    private readonly ToolStripMenuItem _updateItem;
-    private readonly ToolStripMenuItem _autoUpdateItem;
-    private readonly ToolStripMenuItem _startupItem;
-    private readonly ToolStripMenuItem _recreateShortcutItem;
-    private readonly ToolStripMenuItem _exitItem;
+    private readonly TrayMenuForm _menu;
+    private readonly StartupFeedbackForm _feedback;
     private readonly Control _invoker;
     private readonly System.Windows.Forms.Timer _initTimer;
     private readonly System.Windows.Forms.Timer _pollTimer;
@@ -55,6 +36,14 @@ internal sealed class TrayAppContext : ApplicationContext
     private bool _openRequestedWhileBusy;
     private bool _lastPrepareUpdated;
     private string _lastPrepareWarning = "";
+    private bool _startupEnabled;
+    private bool _showingStartupFeedback;
+    private bool _verifyingOpenedService;
+    private int _autoRecoveryAttempts;
+
+    private const string StartupHeadline = "正在启动 WSL 中的 DSH";
+    private const string ReadyDetail = "DSH 已就绪，正在打开窗口…";
+    private const int MaxAutoRecoveryAttempts = 2;
 
     public TrayAppContext(Settings settings, bool backgroundStart)
     {
@@ -64,91 +53,26 @@ internal sealed class TrayAppContext : ApplicationContext
         _edge = new EdgeApp();
 
         _appIcon = LoadAppIcon();
-        _openFont = new Font(SystemFonts.MenuFont ?? SystemFonts.DefaultFont, FontStyle.Bold);
-
-        _statusItem = new ToolStripMenuItem("状态：已停止") { Enabled = false };
-        _openItem = new ToolStripMenuItem("打开 DeepSeek Harness") { Font = _openFont };
-        _restartItem = new ToolStripMenuItem("重启 DSH 服务");
-        _stopItem = new ToolStripMenuItem("停止 DSH 服务");
-        _updateItem = new ToolStripMenuItem("检查 DSH 更新…");
-        _autoUpdateItem = new ToolStripMenuItem("启动时自动更新 DSH");
-        _startupItem = new ToolStripMenuItem("开机时在后台启动");
-        _recreateShortcutItem = new ToolStripMenuItem("重新创建桌面快捷方式");
-        _exitItem = new ToolStripMenuItem("退出（停止 WSL 中的 DSH）");
-
-        _openItem.Click += async (_, _) => await OpenRequestedAsync();
-        _restartItem.Click += async (_, _) => await RestartFromMenuAsync();
-        _stopItem.Click += async (_, _) => await StopFromMenuAsync();
-        _updateItem.Click += async (_, _) => await CheckForUpdatesAsync();
-        _autoUpdateItem.Click += (_, _) => ToggleAutoUpdate();
-        _startupItem.Click += (_, _) => ToggleStartup();
-        _recreateShortcutItem.Click += (_, _) => RecreateDesktopShortcut();
-        _exitItem.Click += async (_, _) => await ExitAsync();
-
-        _autoUpdateItem.ToolTipText = "启动时检查 npm 上的最新 DSH，发现新版本会先更新再启动";
-        _startupItem.ToolTipText = "登录 Windows 时只启动托盘，点击托盘后才启动 WSL 中的 DSH";
-
-        var logsMenu = new ToolStripMenuItem("日志与设置");
-        var trayLogItem = new ToolStripMenuItem("打开托盘日志");
-        trayLogItem.Click += (_, _) => OpenTrayLog();
-        var serverLogItem = new ToolStripMenuItem("打开 DSH 服务日志");
-        serverLogItem.Click += async (_, _) => await OpenServerLogAsync();
-        var dataItem = new ToolStripMenuItem("打开数据目录");
-        dataItem.Click += (_, _) => OpenDataDirectory();
-        var settingsItem = new ToolStripMenuItem("打开配置文件");
-        settingsItem.Click += (_, _) => OpenSettingsFile();
-        logsMenu.DropDownItems.AddRange(new ToolStripItem[]
-        {
-            trayLogItem,
-            serverLogItem,
-            new ToolStripSeparator(),
-            dataItem,
-            settingsItem,
-        });
-
-        _menu = new ContextMenuStrip { ShowItemToolTips = true };
-        _menu.Items.AddRange(new ToolStripItem[]
-        {
-            _statusItem,
-            _openItem,
-            new ToolStripSeparator(),
-            _restartItem,
-            _stopItem,
-            _updateItem,
-            _autoUpdateItem,
-            _startupItem,
-            new ToolStripSeparator(),
-            logsMenu,
-            _recreateShortcutItem,
-            new ToolStripSeparator(),
-            _exitItem,
-        });
-        _menu.Opening += (_, _) =>
-        {
-            _autoUpdateItem.Checked = _settings.AutoUpdateOnStart;
-            try
-            {
-                _startupItem.Checked = ShortcutHelper.StartupShortcutExists;
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("Unable to inspect startup shortcut: " + ex.Message);
-            }
-            UpdateUi();
-        };
+        _feedback = new StartupFeedbackForm(_appIcon);
+        _startupEnabled = ReadStartupShortcutState();
+        _menu = new TrayMenuForm(_appIcon);
+        _menu.ActionInvoked += OnTrayMenuAction;
 
         _tray = new NotifyIcon
         {
             Icon = _appIcon,
             Text = "DeepSeek Harness (WSL)",
-            ContextMenuStrip = _menu,
             Visible = true,
         };
-        _tray.MouseClick += async (_, args) =>
+        _tray.MouseClick += (_, args) =>
         {
             if (args.Button == MouseButtons.Left)
             {
-                await OpenRequestedAsync();
+                _ = OpenRequestedAsync();
+            }
+            else if (args.Button == MouseButtons.Right)
+            {
+                ShowTrayMenu();
             }
         };
 
@@ -169,7 +93,80 @@ internal sealed class TrayAppContext : ApplicationContext
         };
 
         UpdateUi();
+        if (!_backgroundStart)
+        {
+            // Acknowledge the desktop-icon click immediately, before WSL is
+            // contacted or the (slower) Edge window can exist.
+            ShowStartupFeedback();
+        }
         _initTimer.Start();
+    }
+
+    private static bool ReadStartupShortcutState()
+    {
+        try
+        {
+            return ShortcutHelper.StartupShortcutExists;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("Unable to inspect startup shortcut: " + ex.Message);
+            return false;
+        }
+    }
+
+    private void ShowTrayMenu()
+    {
+        if (_exiting)
+        {
+            return;
+        }
+        _startupEnabled = ReadStartupShortcutState();
+        UpdateUi();
+        _menu.ShowAt(Cursor.Position);
+    }
+
+    private void OnTrayMenuAction(TrayMenuAction action)
+    {
+        switch (action)
+        {
+            case TrayMenuAction.Open:
+                _ = OpenRequestedAsync();
+                break;
+            case TrayMenuAction.RestartService:
+                _ = RestartFromMenuAsync();
+                break;
+            case TrayMenuAction.StopService:
+                _ = StopFromMenuAsync();
+                break;
+            case TrayMenuAction.CheckForUpdates:
+                _ = CheckForUpdatesAsync();
+                break;
+            case TrayMenuAction.ToggleAutoUpdate:
+                ToggleAutoUpdate();
+                break;
+            case TrayMenuAction.ToggleStartup:
+                ToggleStartup();
+                break;
+            case TrayMenuAction.OpenTrayLog:
+                OpenTrayLog();
+                break;
+            case TrayMenuAction.OpenServerLog:
+                _ = OpenServerLogAsync();
+                break;
+            case TrayMenuAction.OpenDataDirectory:
+                OpenDataDirectory();
+                break;
+            case TrayMenuAction.OpenSettingsFile:
+                OpenSettingsFile();
+                break;
+            case TrayMenuAction.RecreateShortcut:
+                RecreateDesktopShortcut();
+                break;
+            case TrayMenuAction.Exit:
+                _ = ExitAsync();
+                break;
+        }
     }
 
     private static Stream? _embeddedIconStream;
@@ -224,6 +221,7 @@ internal sealed class TrayAppContext : ApplicationContext
                 {
                     return;
                 }
+                _menu.Dismiss();
                 switch (message)
                 {
                     case "show":
@@ -286,9 +284,22 @@ internal sealed class TrayAppContext : ApplicationContext
         switch (_state)
         {
             case ServiceState.Running when !string.IsNullOrEmpty(_url):
+                if (!await ProbeDshHttpAsync(_url, _lifetime.Token, attempts: 3))
+                {
+                    // The WSL process can still look "running" to the helper
+                    // while its Node event loop is wedged (the page spins forever
+                    // on 127.0.0.1). Refreshing Edge can never fix that; restart
+                    // the service to get a new working process and URL instead.
+                    Log.Warn("WSL DSH is running but its HTTP endpoint is not responding; restarting it automatically");
+                    _autoRecoveryAttempts = Math.Min(_autoRecoveryAttempts + 1, MaxAutoRecoveryAttempts);
+                    await RecoverUnresponsiveServiceAsync();
+                    return;
+                }
+                _autoRecoveryAttempts = 0;
                 OpenEdgeSafely();
                 return;
             case ServiceState.Running:
+                ShowStartupFeedback();
                 await EnsureServiceAsync(openAfter: true, update: false);
                 return;
             case ServiceState.Preparing:
@@ -300,8 +311,234 @@ internal sealed class TrayAppContext : ApplicationContext
             case ServiceState.Stopped:
             case ServiceState.Error:
             default:
+                _autoRecoveryAttempts = 0;
+                ShowStartupFeedback();
                 await EnsureServiceAsync(openAfter: true, update: _settings.AutoUpdateOnStart);
                 return;
+        }
+    }
+
+    private void ShowStartupFeedback(string? initialDetail = null)
+    {
+        if (_exiting)
+        {
+            return;
+        }
+        _showingStartupFeedback = true;
+        if (!_feedback.IsActive || _state == ServiceState.Error)
+        {
+            _feedback.ShowWorking(StartupHeadline, initialDetail ?? "正在连接 WSL…");
+        }
+        else if (!string.IsNullOrWhiteSpace(initialDetail))
+        {
+            _feedback.SetProgress(initialDetail);
+        }
+        else
+        {
+            SyncStartupFeedback();
+        }
+    }
+
+    /// <summary>
+    /// Checks that DSH's HTTP endpoint actually answers. A TCP connect and a
+    /// PID-file status are not enough: a wedged Node process still accepts
+    /// connections and looks "running" to the helper.
+    /// </summary>
+    private static async Task<bool> ProbeDshHttpAsync(string url, CancellationToken token, int attempts)
+    {
+        // Probe the unauthenticated origin with a tiny 401 response. Besides
+        // avoiding sending the launch token, draining the whole response body
+        // matters: aborting a GET after headers can wedge DSH's HTTP server.
+        var uri = new Uri(url);
+        var healthUrl = uri.GetLeftPart(UriPartial.Authority) + "/";
+        for (var attempt = 1; attempt <= attempts; attempt++)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                using var handler = new SocketsHttpHandler
+                {
+                    AllowAutoRedirect = false,
+                    UseProxy = false,
+                    ConnectTimeout = TimeSpan.FromMilliseconds(1200),
+                };
+                using var client = new HttpClient(handler)
+                {
+                    Timeout = TimeSpan.FromMilliseconds(1500),
+                };
+                using var request = new HttpRequestMessage(HttpMethod.Get, healthUrl);
+                using var response = await client.SendAsync(
+                    request, HttpCompletionOption.ResponseHeadersRead, token);
+                await response.Content.ReadAsByteArrayAsync(token);
+                if ((int)response.StatusCode < 500)
+                {
+                    return true;
+                }
+                Log.Warn($"DSH HTTP health check returned {(int)response.StatusCode} (attempt {attempt}/{attempts})");
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                Log.Warn($"DSH HTTP health check timed out (attempt {attempt}/{attempts})");
+            }
+            catch (HttpRequestException ex)
+            {
+                Log.Warn($"DSH HTTP health check failed (attempt {attempt}/{attempts}): {ex.Message}");
+            }
+            if (attempt < attempts)
+            {
+                await Task.Delay(350, token);
+            }
+        }
+        return false;
+    }
+
+    private async Task RecoverUnresponsiveServiceAsync()
+    {
+        if (_exiting || _busy)
+        {
+            return;
+        }
+        _busy = true;
+        _openAfterSuccess = true;
+        UpdateUi();
+        var token = _lifetime.Token;
+        try
+        {
+            Log.Warn($"Restarting the unresponsive WSL DSH service automatically (attempt {_autoRecoveryAttempts}/{MaxAutoRecoveryAttempts})");
+            ShowStartupFeedback("DSH 没有响应，正在自动重启…");
+            if (!await StopServiceInternalAsync(closeEdge: true, token))
+            {
+                return;
+            }
+            if (!await StartAndWaitReadyAsync(token))
+            {
+                return;
+            }
+            if (!await ProbeDshHttpAsync(_url, token, attempts: 3))
+            {
+                Fail("DSH 自动重启后仍没有响应，请稍后点击托盘重试。");
+                return;
+            }
+            Log.Info("Unresponsive DSH service restarted; HTTP endpoint is responding again");
+        }
+        catch (OperationCanceledException)
+        {
+            Log.Info("Automatic DSH recovery canceled");
+        }
+        catch (Exception ex)
+        {
+            Fail("自动恢复 DSH 失败：" + ex.Message);
+        }
+        finally
+        {
+            FinishOperation();
+        }
+    }
+
+    /// <summary>
+    /// After a window opens, sample the HTTP endpoint again. On a slow machine
+    /// the newly booted DSH process can wedge shortly after the page title has
+    /// loaded; catch that case and recover automatically while the splash is
+    /// still visible instead of leaving the user with a spinning page.
+    /// </summary>
+    private void SchedulePostOpenHealthCheck()
+    {
+        if (_exiting)
+        {
+            return;
+        }
+        _ = VerifyOpenedServiceAsync();
+    }
+
+    private async Task VerifyOpenedServiceAsync()
+    {
+        if (_verifyingOpenedService)
+        {
+            return;
+        }
+        _verifyingOpenedService = true;
+        var recovered = false;
+        try
+        {
+            // Give the freshly booted page several seconds to finish its
+            // startup burst. Probing too early (or restarting because the
+            // event loop is busy loading a megabyte of UI) would kill a
+            // perfectly healthy startup.
+            await Task.Delay(6000, _lifetime.Token);
+            if (_exiting || _busy || _state != ServiceState.Running || string.IsNullOrEmpty(_url))
+            {
+                return;
+            }
+            if (await ProbeDshHttpAsync(_url, _lifetime.Token, attempts: 3))
+            {
+                _autoRecoveryAttempts = 0;
+                return;
+            }
+            if (_autoRecoveryAttempts >= MaxAutoRecoveryAttempts)
+            {
+                Log.Error("DSH is still unresponsive after automatic recovery attempts; leaving the window open for a manual retry");
+                return;
+            }
+            _autoRecoveryAttempts++;
+            Log.Warn("DSH stopped responding after its window opened; restarting it automatically");
+            await RecoverUnresponsiveServiceAsync();
+            recovered = true;
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutdown.
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("Post-open DSH health check failed: " + ex.Message);
+        }
+        finally
+        {
+            _verifyingOpenedService = false;
+            if (recovered && !_exiting)
+            {
+                SchedulePostOpenHealthCheck();
+            }
+        }
+    }
+
+    private void DismissStartupFeedback()
+    {
+        _showingStartupFeedback = false;
+        _feedback.Dismiss();
+    }
+
+    private void SyncStartupFeedback()
+    {
+        if (!_showingStartupFeedback || !_feedback.IsActive)
+        {
+            return;
+        }
+        if (_state == ServiceState.Error)
+        {
+            _feedback.ShowError(string.IsNullOrWhiteSpace(_lastError)
+                ? "启动失败，请查看托盘日志。"
+                : _lastError);
+            return;
+        }
+
+        var detail = _state switch
+        {
+            ServiceState.Preparing => string.IsNullOrWhiteSpace(_statusMessage)
+                ? "正在准备 WSL 中的运行环境…"
+                : _statusMessage,
+            ServiceState.Starting => string.IsNullOrWhiteSpace(_statusMessage)
+                ? "正在启动 DSH 服务…"
+                : _statusMessage,
+            ServiceState.Stopping => string.IsNullOrWhiteSpace(_statusMessage)
+                ? "正在停止 DSH 服务…"
+                : _statusMessage,
+            ServiceState.Running => ReadyDetail,
+            _ => "",
+        };
+        if (!string.IsNullOrWhiteSpace(detail))
+        {
+            _feedback.SetProgress(detail);
         }
     }
 
@@ -451,7 +688,7 @@ internal sealed class TrayAppContext : ApplicationContext
     private async Task<bool> StartAndWaitReadyAsync(CancellationToken token)
     {
         _url = "";
-        SetState(ServiceState.Starting, "正在启动 WSL 中的 DSH…");
+        SetState(ServiceState.Starting, "正在 WSL 中启动 DSH 服务…");
         var start = await _wsl.StartAsync(_settings.Port, _settings.Profile, _settings.Workspace, token);
         AddWarnings(start);
         if (!start.Success)
@@ -533,6 +770,8 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             return;
         }
+        DismissStartupFeedback();
+        _autoRecoveryAttempts = 0;
         _busy = true;
         _openAfterSuccess = false;
         UpdateUi();
@@ -562,6 +801,8 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             return;
         }
+        DismissStartupFeedback();
+        _autoRecoveryAttempts = 0;
         _busy = true;
         _openAfterSuccess = true;
         UpdateUi();
@@ -602,6 +843,7 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             return;
         }
+        DismissStartupFeedback();
         _busy = true;
         _openAfterSuccess = false;
         UpdateUi();
@@ -706,6 +948,7 @@ internal sealed class TrayAppContext : ApplicationContext
         UpdateUi();
         if (_exiting)
         {
+            DismissStartupFeedback();
             return;
         }
         if (open && _state == ServiceState.Running && !string.IsNullOrEmpty(_url))
@@ -716,6 +959,11 @@ internal sealed class TrayAppContext : ApplicationContext
         if (clickedWhileBusy && (_state is ServiceState.Stopped or ServiceState.Error))
         {
             _ = OpenRequestedAsync();
+            return;
+        }
+        if (_state != ServiceState.Error)
+        {
+            DismissStartupFeedback();
         }
     }
 
@@ -801,6 +1049,7 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             _lastError = "";
         }
+        SyncStartupFeedback();
         UpdateUi();
     }
 
@@ -815,22 +1064,33 @@ internal sealed class TrayAppContext : ApplicationContext
 
     private void UpdateUi()
     {
-        if (_tray == null || _statusItem == null)
+        if (_tray == null || _menu == null)
         {
             return;
         }
 
-        string statusText = _state switch
+        var statusLabel = _state switch
         {
-            ServiceState.Stopped => "状态：已停止",
-            ServiceState.Preparing => "状态：" + (string.IsNullOrEmpty(_statusMessage) ? "正在准备…" : _statusMessage),
-            ServiceState.Starting => "状态：" + (string.IsNullOrEmpty(_statusMessage) ? "正在启动…" : _statusMessage),
-            ServiceState.Running => "状态：运行中" + (string.IsNullOrEmpty(_version) ? "" : $" · DSH v{_version}"),
-            ServiceState.Stopping => "状态：" + (string.IsNullOrEmpty(_statusMessage) ? "正在停止…" : _statusMessage),
-            ServiceState.Error => "状态：出错",
-            _ => "状态：未知",
+            ServiceState.Stopped => "已停止",
+            ServiceState.Preparing => "准备中",
+            ServiceState.Starting => "启动中",
+            ServiceState.Running => "运行中",
+            ServiceState.Stopping => "停止中",
+            ServiceState.Error => "出错",
+            _ => "未知",
         };
-        _statusItem.Text = statusText;
+        var subtitle = _state switch
+        {
+            ServiceState.Stopped => $"WSL · 端口 {_settings.Port} · 服务未启动",
+            ServiceState.Preparing => string.IsNullOrEmpty(_statusMessage) ? "正在准备运行环境…" : _statusMessage,
+            ServiceState.Starting => string.IsNullOrEmpty(_statusMessage) ? "正在启动 WSL 中的 DSH…" : _statusMessage,
+            ServiceState.Running => string.IsNullOrEmpty(_version)
+                ? $"WSL · 端口 {_settings.Port} · 运行中"
+                : $"WSL · DSH v{_version}",
+            ServiceState.Stopping => string.IsNullOrEmpty(_statusMessage) ? "正在停止 DSH…" : _statusMessage,
+            ServiceState.Error => string.IsNullOrEmpty(_lastError) ? "服务出错了，请查看服务日志" : _lastError,
+            _ => "",
+        };
 
         var shortStatus = _state switch
         {
@@ -844,32 +1104,43 @@ internal sealed class TrayAppContext : ApplicationContext
         };
         _tray.Text = Truncate($"DeepSeek Harness (WSL) - {shortStatus}", 63);
 
-        var idle = !_busy && !_exiting;
-        _openItem.Enabled = !_exiting;
-        _restartItem.Enabled = idle && (_state is ServiceState.Running or ServiceState.Error);
-        _stopItem.Enabled = idle && _state == ServiceState.Running;
-        _updateItem.Enabled = idle;
-        _autoUpdateItem.Enabled = idle;
-        _startupItem.Enabled = idle;
-        _recreateShortcutItem.Enabled = idle;
-        _exitItem.Enabled = !_exiting;
-        _autoUpdateItem.Checked = _settings.AutoUpdateOnStart;
+        _menu.UpdateState(new TrayMenuSnapshot
+        {
+            State = _state,
+            StatusLabel = statusLabel,
+            Subtitle = subtitle,
+            IsBusy = _busy,
+            IsExiting = _exiting,
+            AutoUpdateEnabled = _settings.AutoUpdateOnStart,
+            StartupEnabled = _startupEnabled,
+        });
     }
 
     private void OpenEdgeSafely()
     {
         if (string.IsNullOrEmpty(_url))
         {
+            DismissStartupFeedback();
             ShowBalloon("无法打开", "DSH 尚未就绪，请稍后重试。", ToolTipIcon.Warning);
             return;
         }
         try
         {
-            _edge.Open(_url);
-            Log.Info($"Opened DSH app window (port {_settings.Port})");
+            if (_edge.Open(_url))
+            {
+                Log.Info($"Opened DSH app window (port {_settings.Port})");
+                SchedulePostOpenHealthCheck();
+            }
+            else
+            {
+                Log.Error("Edge app window did not appear after launch");
+                DismissStartupFeedback();
+                ShowBalloon("无法打开 DSH 窗口", "DSH 已就绪，但 Edge 窗口没有出现。请查看托盘日志后重试。", ToolTipIcon.Error);
+            }
         }
         catch (FileNotFoundException ex)
         {
+            DismissStartupFeedback();
             Log.Error("Microsoft Edge not found: " + ex.Message);
             MessageBox.Show(
                 ex.Message + "\n\n请安装 Microsoft Edge 后重试。",
@@ -879,8 +1150,13 @@ internal sealed class TrayAppContext : ApplicationContext
         }
         catch (Exception ex)
         {
+            DismissStartupFeedback();
             Log.Error("Unable to open Edge app window: " + ex.Message);
             ShowBalloon("无法打开 Edge", ex.Message, ToolTipIcon.Error);
+        }
+        finally
+        {
+            DismissStartupFeedback();
         }
     }
 
@@ -890,9 +1166,7 @@ internal sealed class TrayAppContext : ApplicationContext
         try
         {
             _settings.Save();
-            _autoUpdateItem.Checked = _settings.AutoUpdateOnStart;
             Log.Info("Auto-update on start set to " + _settings.AutoUpdateOnStart);
-            ShowBalloon("DeepSeek Harness (WSL)", _settings.AutoUpdateOnStart ? "启动时会自动更新 DSH。" : "启动时不再自动更新 DSH。", ToolTipIcon.Info);
         }
         catch (Exception ex)
         {
@@ -907,14 +1181,14 @@ internal sealed class TrayAppContext : ApplicationContext
     {
         try
         {
-            var enable = !ShortcutHelper.StartupShortcutExists;
+            var enable = !ReadStartupShortcutState();
             ShortcutHelper.SetStartupShortcut(enable);
-            _startupItem.Checked = enable;
+            _startupEnabled = enable;
             Log.Info("Startup shortcut set to " + enable);
-            ShowBalloon("DeepSeek Harness (WSL)", enable ? "已开启开机后台托盘。" : "已关闭开机后台托盘。", ToolTipIcon.Info);
         }
         catch (Exception ex)
         {
+            _startupEnabled = ReadStartupShortcutState();
             Log.Error("Unable to update startup shortcut: " + ex.Message);
             ShowBalloon("无法修改开机启动", ex.Message, ToolTipIcon.Error);
         }
@@ -1046,7 +1320,9 @@ internal sealed class TrayAppContext : ApplicationContext
         _exiting = true;
         _openAfterSuccess = false;
         _openRequestedWhileBusy = false;
+        DismissStartupFeedback();
         Log.Info("Exit requested; stopping WSL DSH");
+        _menu.Dismiss();
         _pollTimer.Stop();
         _lifetime.Cancel();
         SetState(ServiceState.Stopping, "正在停止 DSH 并退出…");
@@ -1112,6 +1388,7 @@ internal sealed class TrayAppContext : ApplicationContext
         }
         try
         {
+            _menu.Dismiss();
             _menu.Dispose();
         }
         catch
@@ -1119,7 +1396,14 @@ internal sealed class TrayAppContext : ApplicationContext
         }
         try
         {
-            _openFont.Dispose();
+            _feedback.Dismiss();
+            _feedback.Dispose();
+        }
+        catch
+        {
+        }
+        try
+        {
             _appIcon.Dispose();
         }
         catch

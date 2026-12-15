@@ -103,10 +103,20 @@ internal static class Program
         if (!createdNew)
         {
             var message = command ?? (background ? null : "show");
-            if (message != null && !SingleInstance.Send(message))
+            if (message != null)
             {
-                Log.Warn($"Unable to send '{message}' to the running tray instance");
-                return 1;
+                // This short-lived second instance was normally started by the
+                // desktop shortcut and therefore owns Windows' foreground
+                // activation permission. Pass it on before asking the existing
+                // tray to open DSH, so the Edge window can actually come to the
+                // front instead of opening behind the current app.
+                var handedOff = NativeMethods.AllowSetForegroundWindow(NativeMethods.AsfwAny);
+                Log.Info($"Foreground permission handed to running tray: {handedOff}");
+                if (!SingleInstance.Send(message))
+                {
+                    Log.Warn($"Unable to send '{message}' to the running tray instance");
+                    return 1;
+                }
             }
             return 0;
         }
