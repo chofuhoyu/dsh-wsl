@@ -1,0 +1,19 @@
+# Build output
+bin/
+obj/
+artifacts/
+publish/
+*.user
+*.suo
+.vs/
+.idea/
+
+# Local tools and scratch files
+.tools/
+.tmp/
+*.log
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
