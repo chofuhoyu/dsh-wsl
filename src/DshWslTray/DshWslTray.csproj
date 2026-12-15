@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>DshWslTray</RootNamespace>
+    <AssemblyName>DshWslTray</AssemblyName>
+    <ApplicationIcon>assets\dsh.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <Version>0.1.0</Version>
+    <FileVersion>0.1.0.0</FileVersion>
+    <AssemblyVersion>0.1.0.0</AssemblyVersion>
+    <InformationalVersion>0.1.0</InformationalVersion>
+    <Authors>chofuhoyu</Authors>
+    <Product>DeepSeek Harness (WSL)</Product>
+    <AssemblyTitle>DeepSeek Harness (WSL)</AssemblyTitle>
+    <Description>Windows tray launcher for DeepSeek Harness running in WSL2</Description>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>embedded</DebugType>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\scripts\dsh-wsl.sh" LogicalName="DshWslTray.dsh-wsl.sh" />
+    <EmbeddedResource Include="assets\dsh.ico" LogicalName="DshWslTray.dsh.ico" />
+    <None Include="assets\dsh.ico" />
+  </ItemGroup>
+
+</Project>
