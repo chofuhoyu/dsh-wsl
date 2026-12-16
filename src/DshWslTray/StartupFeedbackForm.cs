@@ -65,6 +65,7 @@ internal sealed class StartupFeedbackForm : Form
     private float _angle;
     private bool _active;
     private bool _failed;
+    private Screen _targetScreen = DisplayLayout.PrimaryScreen();
     private string _headline = "正在启动 WSL 中的 DSH";
     private string _detail = "正在连接 WSL…";
     private Rectangle _workArea;
@@ -157,7 +158,7 @@ internal sealed class StartupFeedbackForm : Form
     /// Shows the progress card, or resets an existing error card back to work.
     /// The first frame is rendered before the window becomes visible.
     /// </summary>
-    public void ShowWorking(string headline, string detail)
+    public void ShowWorking(string headline, string detail, Screen? targetScreen = null)
     {
         if (IsDisposed)
         {
@@ -165,6 +166,7 @@ internal sealed class StartupFeedbackForm : Form
         }
 
         _failed = false;
+        _targetScreen = targetScreen ?? DisplayLayout.PrimaryScreen();
         _headline = string.IsNullOrWhiteSpace(headline) ? "正在启动 WSL 中的 DSH" : headline;
         _detail = NormalizeDetail(detail);
         _active = true;
@@ -267,9 +269,9 @@ internal sealed class StartupFeedbackForm : Form
     {
         _palette = (_themeOverride ?? SystemPrefersDark()) ? TrayMenuPalette.Dark : TrayMenuPalette.Light;
         BackColor = _palette.BackgroundBottom;
-        // Startup feedback and a newly launched DSH window share the same
-        // target display (the largest secondary display when one exists).
-        var screen = DisplayLayout.PreferredScreen();
+        // The caller supplies the display where the next DSH Edge window will
+        // open (its last saved placement, or the primary display by default).
+        var screen = _targetScreen;
         _scale = DisplayLayout.GetScaleForPoint(DisplayLayout.CenterOf(screen));
         EnsureResources(_scale);
         Cursor = _failed ? Cursors.Hand : Cursors.Default;

@@ -11,11 +11,11 @@ internal sealed class EdgeApp
 {
     private const string AppWindowClass = "Chrome_WidgetWin_1";
     private const string WindowTitlePrefix = "DeepSeek Harness";
-    private const uint SwpNoZOrder = 0x0004;
-    private const uint SwpNoActivate = 0x0010;
     private const int WmKeyDown = 0x0100;
     private const int WmKeyUp = 0x0101;
     private const int VkF5 = 0x74;
+    private const int DefaultWindowWidth = 1320;
+    private const int DefaultWindowHeight = 880;
     private static readonly TimeSpan WindowAppearTimeout = TimeSpan.FromSeconds(12);
     private static readonly TimeSpan PageReadyTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan ReloadRecoveryTimeout = TimeSpan.FromSeconds(4);
@@ -36,6 +36,40 @@ internal sealed class EdgeApp
     public string? EdgePath => _edgePath ??= FindEdge();
 
     public bool HasAppWindow => FindWindows().Count > 0;
+
+    /// <summary>
+    /// Picks the monitor where the next DSH window will open: a live window's
+    /// monitor first, otherwise the monitor of Edge's own last saved placement,
+    /// otherwise Windows' primary display (where a window with no saved
+    /// placement normally opens).
+    /// </summary>
+    public Screen GetOpenTargetScreen()
+    {
+        try
+        {
+            var existing = FindWindows();
+            if (existing.Count > 0 &&
+                NativeMethods.GetWindowRect(existing[0], out var rect))
+            {
+                return Screen.FromRectangle(Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom));
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("Unable to determine the existing DSH window's display: " + ex.Message);
+        }
+
+        var placement = ReadSavedPlacement();
+        if (placement != null)
+        {
+            var screen = DisplayLayout.FindScreenForPlacement(placement);
+            if (screen != null)
+            {
+                return screen;
+            }
+        }
+        return DisplayLayout.PrimaryScreen();
+    }
 
     public bool Open(string url)
     {
@@ -77,6 +111,11 @@ internal sealed class EdgeApp
         }
         Directory.CreateDirectory(_userDataDirectory);
         DisableTranslateOffer();
+        var savedPlacement = ReadSavedPlacement();
+        var savedScreen = savedPlacement == null
+            ? null
+            : DisplayLayout.FindScreenForPlacement(savedPlacement);
+        var restoreSavedPlacement = savedPlacement != null && savedScreen != null;
 
         var startInfo = new ProcessStartInfo
         {
@@ -92,17 +131,36 @@ internal sealed class EdgeApp
         startInfo.ArgumentList.Add("--disable-background-mode");
         startInfo.ArgumentList.Add("--disable-sync");
         startInfo.ArgumentList.Add("--disable-features=msEdgeFirstRunExperience,msEdgeOnRampFRE");
-        startInfo.ArgumentList.Add("--window-size=1320,880");
+        if (restoreSavedPlacement)
+        {
+            // Edge saves the app window's last position and size in its profile
+            // but a fresh --app process does not restore it by itself. Pass
+            // those exact values at launch so the window is born at the user's
+            // last chosen position instead of appearing on one display and
+            // being moved to another. This is Edge's own saved placement, not
+            // a hard-coded monitor preference.
+            startInfo.ArgumentList.Add($"--window-position={savedPlacement!.Left},{savedPlacement.Top}");
+            startInfo.ArgumentList.Add($"--window-size={savedPlacement.Width},{savedPlacement.Height}");
+            Log.Info($"Opening DSH window at Edge's saved placement on {savedScreen!.DeviceName}: " +
+                     $"{savedPlacement.Left},{savedPlacement.Top} ({savedPlacement.Width}x{savedPlacement.Height})");
+        }
+        else
+        {
+            // No saved placement on a connected display: keep a sensible
+            // initial size and let Windows/Edge decide where to put it.
+            startInfo.ArgumentList.Add($"--window-size={DefaultWindowWidth},{DefaultWindowHeight}");
+            Log.Info("No saved DSH window placement on a connected display; letting Edge choose its initial position");
+        }
 
         var windowsBeforeLaunch = SnapshotMsEdgeWindows();
         Process.Start(startInfo);
         _lastUrl = url;
 
         // Edge can need several seconds to create its window after the previous
-        // instance has exited. Wait for the real window, put it on the same
-        // display as the startup card, and bring it to the foreground. Without
-        // that last step the new window can stay behind another app while its
-        // web page still looks like it is loading forever.
+        // instance has exited. Wait for the real window and bring it to the
+        // foreground. Without that last step the new window can stay behind
+        // another app while its web page still looks like it is loading
+        // forever. Placement is deliberately left to Edge/Windows.
         var window = WaitForNewWindow(windowsBeforeLaunch, WindowAppearTimeout);
         if (window == IntPtr.Zero)
         {
@@ -110,7 +168,6 @@ internal sealed class EdgeApp
             return false;
         }
         RememberWindowProcess(window);
-        PlaceWindowOnPreferredScreen(window);
         if (!FocusWindow(window))
         {
             Log.Warn("Edge app window was created but Windows did not confirm it as the foreground window");
@@ -266,54 +323,6 @@ internal sealed class EdgeApp
         }
     }
 
-    private static void PlaceWindowOnPreferredScreen(IntPtr window)
-    {
-        try
-        {
-            var screen = DisplayLayout.PreferredScreen();
-            var work = screen.WorkingArea;
-            var scale = DisplayLayout.GetScaleForPoint(DisplayLayout.CenterOf(screen));
-            var workWidthDip = work.Width / scale;
-            var workHeightDip = work.Height / scale;
-            var widthDip = Math.Min(1320f, Math.Max(640f, workWidthDip * 0.92f));
-            var heightDip = Math.Min(880f, Math.Max(480f, workHeightDip * 0.92f));
-            var width = Math.Min(work.Width, Math.Max(1, (int)MathF.Round(widthDip * scale)));
-            var height = Math.Min(work.Height, Math.Max(1, (int)MathF.Round(heightDip * scale)));
-            var x = work.Left + (work.Width - width) / 2;
-            var y = work.Top + (work.Height - height) / 2;
-
-            if (NativeMethods.IsIconic(window) || NativeMethods.IsZoomed(window))
-            {
-                NativeMethods.ShowWindowAsync(window, NativeMethods.SwRestore);
-                Thread.Sleep(40);
-            }
-
-            for (var attempt = 0; attempt < 3; attempt++)
-            {
-                if (!NativeMethods.SetWindowPos(
-                        window, IntPtr.Zero, x, y, width, height, SwpNoZOrder | SwpNoActivate))
-                {
-                    Log.Warn("Unable to move the DSH window to the preferred display");
-                    return;
-                }
-                Thread.Sleep(80);
-                if (NativeMethods.GetWindowRect(window, out var rect) &&
-                    Math.Abs(rect.Left - x) <= 2 &&
-                    Math.Abs(rect.Top - y) <= 2 &&
-                    Math.Abs(rect.Right - rect.Left - width) <= 2 &&
-                    Math.Abs(rect.Bottom - rect.Top - height) <= 2)
-                {
-                    break;
-                }
-            }
-            Log.Info($"DSH window placed on {screen.DeviceName} at {x},{y} ({width}x{height})");
-        }
-        catch (Exception ex)
-        {
-            Log.Warn("Unable to place the DSH window on the preferred display: " + ex.Message);
-        }
-    }
-
     public void CloseAppWindows()
     {
         var windows = FindWindows();
@@ -378,6 +387,89 @@ internal sealed class EdgeApp
             }
         }
         return true;
+    }
+
+    /// <summary>
+    /// Reads the last app-window placement Edge saved in its dedicated profile.
+    /// Edge writes browser.app_window_placement when the app window closes;
+    /// this is the user's actual last position and size, not a preferred
+    /// monitor. Returns null when there is no usable placement yet.
+    /// </summary>
+    private EdgeWindowPlacement? ReadSavedPlacement()
+    {
+        try
+        {
+            var preferencesPath = Path.Combine(_userDataDirectory, "Default", "Preferences");
+            if (!File.Exists(preferencesPath))
+            {
+                return null;
+            }
+            var preferences = JsonNode.Parse(File.ReadAllText(preferencesPath, Encoding.UTF8)) as JsonObject;
+            var placement = FindPlacement(preferences?["browser"]?["app_window_placement"]);
+            return placement is { IsUsable: true } ? placement : null;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("Unable to read Edge's saved window placement: " + ex.Message);
+            return null;
+        }
+    }
+
+    private static EdgeWindowPlacement? FindPlacement(JsonNode? node)
+    {
+        if (node is not JsonObject obj)
+        {
+            return null;
+        }
+
+        if (TryReadInt(obj, "left", out var left) &&
+            TryReadInt(obj, "top", out var top) &&
+            TryReadInt(obj, "right", out var right) &&
+            TryReadInt(obj, "bottom", out var bottom) &&
+            TryReadInt(obj, "work_area_left", out var workAreaLeft) &&
+            TryReadInt(obj, "work_area_top", out var workAreaTop) &&
+            TryReadInt(obj, "work_area_right", out var workAreaRight) &&
+            TryReadInt(obj, "work_area_bottom", out var workAreaBottom))
+        {
+            var placement = new EdgeWindowPlacement(
+                left, top, right, bottom,
+                workAreaLeft, workAreaTop, workAreaRight, workAreaBottom);
+            if (placement.IsUsable)
+            {
+                return placement;
+            }
+        }
+
+        foreach (var property in obj)
+        {
+            var found = FindPlacement(property.Value);
+            if (found != null)
+            {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    private static bool TryReadInt(JsonObject obj, string key, out int value)
+    {
+        value = 0;
+        if (obj[key] is not JsonValue jsonValue)
+        {
+            return false;
+        }
+        if (jsonValue.TryGetValue<int>(out value))
+        {
+            return true;
+        }
+        if (jsonValue.TryGetValue<long>(out var longValue) &&
+            longValue >= int.MinValue &&
+            longValue <= int.MaxValue)
+        {
+            value = (int)longValue;
+            return true;
+        }
+        return false;
     }
 
     /// <summary>

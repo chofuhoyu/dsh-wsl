@@ -327,7 +327,10 @@ internal sealed class TrayAppContext : ApplicationContext
         _showingStartupFeedback = true;
         if (!_feedback.IsActive || _state == ServiceState.Error)
         {
-            _feedback.ShowWorking(StartupHeadline, initialDetail ?? "正在连接 WSL…");
+            _feedback.ShowWorking(
+                StartupHeadline,
+                initialDetail ?? "正在连接 WSL…",
+                _edge.GetOpenTargetScreen());
         }
         else if (!string.IsNullOrWhiteSpace(initialDetail))
         {
